@@ -20,7 +20,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "3.1-multi"
+local VERSION = "3.2-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -94,6 +94,7 @@ local CONFIG_DEFAULTS = {
   { "discordWebhookURL", "" },
   { "errorPingUserID", "" },
   { "onlySendErrors", false },
+  { "pipelineMinTier", 8 }, -- Tiers >= this use SRTF pipelining (no split); set 11 to split all, 1 to pipeline all
 }
 
 local config = {}
@@ -1034,11 +1035,16 @@ local function pushUpToRuns(tier, desiredRuns, alreadyPushed)
   return pushed, nil, true
 end
 
--- Tops up any active crafting arrays currently below the 30,720 cap (in-place, no extraction!).
+local function isPipelinedTier(tier)
+  return type(tier) == "number" and tier >= (tonumber(config.pipelineMinTier) or 8)
+end
+
+-- Tops up any active crafting arrays (non-pipelined tiers) currently below the 30,720 cap (in-place!).
 local function topUpArraysOnTier(freedTier, skipArr)
   if not freedTier then return end
   for _, a in ipairs(arrays) do
-    if a ~= skipArr and a.state == "CRAFTING" and a.providedTier and (a.providedNanites or 0) < maxNanitesPerArray then
+    if a ~= skipArr and a.state == "CRAFTING" and a.providedTier
+        and not isPipelinedTier(a.providedTier) and (a.providedNanites or 0) < maxNanitesPerArray then
       local pat = nanitePattern(a.providedTier)
       local maxRuns = pat and maxRunsForPattern(pat)
       local curRuns = a.providedRuns or 0
@@ -1061,12 +1067,34 @@ local function topUpArraysOnTier(freedTier, skipArr)
   end
 end
 
--- Rebalances peer crafting arrays down to a fair 1/k share so shared nanites (including
--- shared high-tier filler nanites like T6) are freed back into the Nanite Subnet.
+local function clearPipelineDeferrals()
+  for _, a in ipairs(arrays) do
+    a.pipelineDeferred = false
+  end
+end
+
+local function remainingWork(arr)
+  local addr = arr.referenceAddress or (arr.assignments and arr.assignments[1] and arr.assignments[1].address)
+  if not addr then return math.huge end
+  local node = component.proxy(addr)
+  local pOk, prog = pcall(node.getWorkProgress)
+  local mOk, maxProg = pcall(node.getWorkMaxProgress)
+  local parOk, par = pcall(node.getParallelRecipesInProgress)
+  if pOk and mOk and prog and maxProg and maxProg > 0 then
+    local rem = math.max(0, maxProg - prog)
+    local mult = (parOk and par and par > 0) and par or 1
+    return rem * mult
+  end
+  return math.huge
+end
+
+-- Rebalances peer crafting arrays (non-pipelined tiers only) down to a fair 1/k share so shared
+-- nanites (including shared filler nanites like T6) are freed back into the Nanite Subnet.
 local function rebalancePeers(requester)
   local activePeers = {}
   for _, peer in ipairs(arrays) do
-    if peer ~= requester and peer.state == "CRAFTING" and peer.providedTier and (peer.providedRuns or 0) > 1 then
+    if peer ~= requester and peer.state == "CRAFTING" and peer.providedTier
+        and not isPipelinedTier(peer.providedTier) and (peer.providedRuns or 0) > 1 then
       table.insert(activePeers, peer)
     end
   end
@@ -1106,18 +1134,42 @@ local function rebalancePeers(requester)
   return rebalancedAny, k
 end
 
--- Supplies `required` ({ tier, name }) to `arr` dynamically.
--- Works for both pure-tier patterns AND mixed-tier filler patterns (e.g. 1 T4 + 2560 T6).
+-- Supplies `required` ({ tier, name }) to `arr` dynamically:
+--   * Tiers < pipelineMinTier (default T1-T7): dynamic split & rebalance across arrays.
+--   * Tiers >= pipelineMinTier (default T8-T10): SRTF pipelining (no splitting; gives 100% of
+--     available stock up to 30,720 to whichever array has lowest remaining recipe work, preempting
+--     slower peers cleanly and waking deferred peers the instant T8-T10 is freed).
 local function supplyNanitesForArray(arr, required)
   local tier = required.tier
   if type(tier) ~= "number" or tier < 1 or tier > NANITE_TIER_COUNT then
     return false, "unrecognized tier index " .. tostring(tier)
   end
 
+  local pipelined = isPipelinedTier(tier)
+  arr.desiredTier = tier
+
+  -- Fast zero-overhead skip if already politely deferred to a higher-priority pipelined peer
+  if pipelined and arr.providedTier == nil and arr.pipelineDeferred then
+    local myWork = remainingWork(arr)
+    local higherPriorityActive = false
+    for _, peer in ipairs(arrays) do
+      if peer ~= arr and peer.state == "CRAFTING" and isPipelinedTier(peer.providedTier) then
+        if remainingWork(peer) <= myWork * 1.02 then
+          higherPriorityActive = true
+          break
+        end
+      end
+    end
+    if higherPriorityActive then
+      arr.swapFailureSeconds = 0
+      return true
+    end
+    arr.pipelineDeferred = false
+  end
+
   local pattern, patErr = nanitePattern(tier)
   if not pattern then return false, patErr end
 
-  arr.desiredTier = tier
   local oldTier = arr.providedTier
 
   -- Step 1: Extract old tier from arr (keep Toggle Bus open for immediate insertion)
@@ -1126,6 +1178,70 @@ local function supplyNanitesForArray(arr, required)
     local ok, err = extractNanitesForArray(arr, true)
     if not ok then return false, "extract old tier: " .. tostring(err) end
     busOpen = true
+    if isPipelinedTier(oldTier) then
+      clearPipelineDeferrals()
+    end
+  end
+
+  -- Helper for SRTF pipelined contention on tiers >= pipelineMinTier (no splitting!)
+  local function handlePipelineShortage(currentPushed)
+    local pipelinePeers = {}
+    local myWork = remainingWork(arr)
+    local minPeerWork = math.huge
+    for _, peer in ipairs(arrays) do
+      if peer ~= arr and peer.state == "CRAFTING" and isPipelinedTier(peer.providedTier) then
+        table.insert(pipelinePeers, peer)
+        local pw = remainingWork(peer)
+        if pw < minPeerWork then minPeerWork = pw end
+      end
+    end
+
+    if #pipelinePeers == 0 then
+      -- No peer holds T8-T10; stock is simply < 30,720 cap (e.g. 10k T10). Push 100% of what's available!
+      return "push_max", currentPushed
+    end
+
+    if myWork < minPeerWork * 0.98 then
+      -- Preempt slower peers holding T8-T10!
+      if busOpen then
+        closeNaniteBus(arr)
+        busOpen = false
+      end
+      for _, peer in ipairs(pipelinePeers) do
+        if remainingWork(peer) > myWork then
+          local peerTier = peer.providedTier
+          log(LEVEL.INFO, string.format("[%s] Preempting %s (T%d) for shorter remaining work.", arr.name, peer.name, peerTier))
+          local exOk, exErr = extractNanitesForArray(peer, false)
+          if not exOk then
+            log(LEVEL.WARN, "preempt extract on " .. peer.name .. " failed: " .. tostring(exErr))
+          else
+            peer.currentTier = "Wait T" .. tostring(peerTier)
+            peer.pipelineDeferred = true
+            peer.swapFailureSeconds = 0
+            renderDirty = true
+          end
+        end
+      end
+      local openOk, openErr = openNaniteBus(arr, currentPushed > 0)
+      if not openOk then return "error", openErr end
+      busOpen = true
+      return "push_max", currentPushed
+    end
+
+    -- Higher-priority peer holds T8-T10: politely defer without splitting or timing out
+    if currentPushed > 0 then
+      extractNanitesForArray(arr, false)
+      busOpen = false
+    elseif busOpen then
+      closeNaniteBus(arr)
+      busOpen = false
+    end
+    arr.currentTier = "Wait T" .. tostring(tier)
+    arr.pipelineDeferred = true
+    arr.swapFailureSeconds = 0
+    renderDirty = true
+    log(LEVEL.DEBUG, string.format("[%s] Deferred T%d (SRTF pipelining: waiting on shorter-remaining peer).", arr.name, tier))
+    return "deferred", 0
   end
 
   if not busOpen then
@@ -1134,7 +1250,7 @@ local function supplyNanitesForArray(arr, required)
     busOpen = true
   end
 
-  -- Step 2: Measure actual nanites per run on first use of this tier (supports 1 T4 + 2560 T6!)
+  -- Step 2: Measure actual nanites per run on first use of this tier (supports mixed-tier filler!)
   local pushedRuns = 0
   local didRebalance = false
   local activeCount = 1
@@ -1142,16 +1258,23 @@ local function supplyNanitesForArray(arr, required)
   if not pattern.nanitesPerRun then
     local ok1, err1, short1 = requestNanitesRuns(tier, 1)
     if not ok1 and short1 then
-      closeNaniteBus(arr)
-      busOpen = false
-      didRebalance, activeCount = rebalancePeers(arr)
-      local openOk, openErr = openNaniteBus(arr, false)
-      if not openOk then return false, openErr end
-      busOpen = true
-      ok1, err1 = requestNanitesRuns(tier, 1)
+      if pipelined then
+        local action, info = handlePipelineShortage(0)
+        if action == "deferred" then return true end
+        if action == "error" then return false, info end
+        ok1, err1 = requestNanitesRuns(tier, 1)
+      else
+        closeNaniteBus(arr)
+        busOpen = false
+        didRebalance, activeCount = rebalancePeers(arr)
+        local openOk, openErr = openNaniteBus(arr, false)
+        if not openOk then return false, openErr end
+        busOpen = true
+        ok1, err1 = requestNanitesRuns(tier, 1)
+      end
     end
     if not ok1 then
-      closeNaniteBus(arr)
+      if busOpen then closeNaniteBus(arr) end
       return false, "could not push 1 run of T" .. tier .. ": " .. tostring(err1)
     end
     pushedRuns = 1
@@ -1161,43 +1284,55 @@ local function supplyNanitesForArray(arr, required)
       tier, pattern.nanitesPerRun, pattern.outputPerCraft))
   end
 
-  -- Step 3: Try pushing up to full 30,720 cap (or fair 1/k share if we already rebalanced peers)
+  -- Step 3: Push up to full 30,720 cap (pipelined tiers never split; lower tiers rebalance 1/k)
   local maxRuns = maxRunsForPattern(pattern) or 1
-  local targetRuns = didRebalance and math.max(1, math.floor(maxRuns / activeCount)) or maxRuns
+  local targetRuns = (not pipelined and didRebalance) and math.max(1, math.floor(maxRuns / activeCount)) or maxRuns
 
   if pushedRuns < targetRuns then
     local okFull, errFull, shortFull = requestNanitesRuns(tier, targetRuns - pushedRuns)
     if okFull then
       pushedRuns = targetRuns
     elseif shortFull then
-      if not didRebalance then
-        closeNaniteBus(arr)
-        busOpen = false
-        local rebalanced, k = rebalancePeers(arr)
-        didRebalance, activeCount = rebalanced, k
-        local openOk, openErr = openNaniteBus(arr, pushedRuns > 0)
-        if not openOk then return false, openErr end
-        busOpen = true
-        if rebalanced then
-          targetRuns = math.max(1, math.floor(maxRuns / k))
-        end
-      end
-      if pushedRuns < targetRuns then
-        local newPushed, pushErr = pushUpToRuns(tier, targetRuns, pushedRuns)
+      if pipelined then
+        local action, info = handlePipelineShortage(pushedRuns)
+        if action == "deferred" then return true end
+        if action == "error" then return false, info end
+        local newPushed, pushErr = pushUpToRuns(tier, maxRuns, pushedRuns)
         pushedRuns = newPushed
         if pushedRuns == 0 then
-          closeNaniteBus(arr)
+          if busOpen then closeNaniteBus(arr) end
           return false, "not enough ingredients in Nanite Subnet for T" .. tier .. (pushErr and (": " .. tostring(pushErr)) or "")
+        end
+      else
+        if not didRebalance then
+          closeNaniteBus(arr)
+          busOpen = false
+          local rebalanced, k = rebalancePeers(arr)
+          didRebalance, activeCount = rebalanced, k
+          local openOk, openErr = openNaniteBus(arr, pushedRuns > 0)
+          if not openOk then return false, openErr end
+          busOpen = true
+          if rebalanced then
+            targetRuns = math.max(1, math.floor(maxRuns / k))
+          end
+        end
+        if pushedRuns < targetRuns then
+          local newPushed, pushErr = pushUpToRuns(tier, targetRuns, pushedRuns)
+          pushedRuns = newPushed
+          if pushedRuns == 0 then
+            if busOpen then closeNaniteBus(arr) end
+            return false, "not enough ingredients in Nanite Subnet for T" .. tier .. (pushErr and (": " .. tostring(pushErr)) or "")
+          end
         end
       end
     else
-      closeNaniteBus(arr)
+      if busOpen then closeNaniteBus(arr) end
       return false, errFull
     end
   end
 
   if pushedRuns == 0 then
-    closeNaniteBus(arr)
+    if busOpen then closeNaniteBus(arr) end
     return false, "not enough ingredients in Nanite Subnet for T" .. tier
   end
 
@@ -1208,14 +1343,19 @@ local function supplyNanitesForArray(arr, required)
   arr.providedRuns = pushedRuns
   arr.providedNanites = (actualCount and actualCount > 0) and actualCount or (pushedRuns * pattern.nanitesPerRun)
   arr.currentTier = required.name and (TIER_DISPLAY_NAMES[required.name] or required.name) or ("T" .. tier)
+  arr.pipelineDeferred = false
   arr.swapFailureSeconds = 0
   renderDirty = true
   log(LEVEL.DEBUG, string.format("%s supplied %d run(s) of T%d (%s, %d nanites).",
     arr.name, pushedRuns, tier, arr.currentTier, arr.providedNanites))
 
-  -- Step 4: If we returned an old tier, top up any peer arrays currently under the 30,720 cap
+  -- Step 4: If we returned an old tier, wake deferred peers / top up under-cap non-pipelined peers
   if oldTier and oldTier ~= tier then
-    topUpArraysOnTier(oldTier, arr)
+    if isPipelinedTier(oldTier) then
+      clearPipelineDeferrals()
+    else
+      topUpArraysOnTier(oldTier, arr)
+    end
   end
   return true
 end
@@ -1519,9 +1659,13 @@ local function finishArray(arr)
   arr.state = "IDLE"
   renderDirty = true
 
-  -- Top up any peer arrays still using oldTier now that its nanites are back in the subnet
+  -- Wake any deferred pipelined arrays / top up any under-cap non-pipelined peers
   if oldTier then
-    topUpArraysOnTier(oldTier)
+    if isPipelinedTier(oldTier) then
+      clearPipelineDeferrals()
+    else
+      topUpArraysOnTier(oldTier, arr)
+    end
   end
 end
 
@@ -1727,7 +1871,8 @@ local function loadConfig()
     local key, raw = line:match("^%s*(%a+)%s*=%s*(.-)%s*$")
     if key and config[key] ~= nil then
       local value = raw:match('^"(.*)"$') or raw:match("^'(.*)'$") or raw
-      if type(config[key]) == "boolean" then value = value:lower() == "true" end
+      if type(config[key]) == "boolean" then value = value:lower() == "true"
+      elseif type(config[key]) == "number" then value = tonumber(value) or config[key] end
       config[key] = value
     end
   end
