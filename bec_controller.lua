@@ -20,7 +20,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "3.0-multi"
+local VERSION = "3.1-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -224,8 +224,8 @@ local function render(force)
   if not w then return end
 
   pcall(gpu.setForeground, 0x66CCFF)
-  local header = string.format("BEC Controller v%s  |  Arrays: %d (%d active, %d idle)",
-    VERSION, #arrays, countArraysByState("CRAFTING") + countArraysByState("STARTING"), countArraysByState("IDLE"))
+  local header = string.format("BEC Controller v%s  |  Arrays: %d (%d craft, %d wait, %d idle)",
+    VERSION, #arrays, countArraysByState("CRAFTING") + countArraysByState("STARTING"), countArraysByState("WAITING_CONDENSATE"), countArraysByState("IDLE"))
   pcall(gpu.set, 2, 1, header:sub(1, math.max(0, w - 2)))
   pcall(gpu.setForeground, 0xFFFFFF)
 
@@ -246,9 +246,10 @@ local function render(force)
     elseif arr.state == "ERROR" then stateColor = 0xFF6666
     elseif arr.state == "IDLE" then stateColor = 0xAAAAAA end
 
+    local stateLabel = arr.state == "WAITING_CONDENSATE" and "WAIT_COND" or arr.state
     local line = string.format("%s | %s | %s | %s | %s",
       padRight(arr.name, 9),
-      padRight(arr.state, 10),
+      padRight(stateLabel, 10),
       padRight(recipeStr, 26),
       padRight(tierStr, 20),
       progStr
@@ -786,28 +787,54 @@ end
 
 -- Condensate & Per-Array Maxwell Gates (bec_diode)
 
+local function getArrayNeededCondensate(arr)
+  local needed = {}
+  if arr.recipe and arr.recipe.fluids then
+    for _, fluid in ipairs(arr.recipe.fluids) do
+      needed[fluid.entangledName] = (needed[fluid.entangledName] or 0) + (fluid.amountPerCopy * arr.recipe.copies)
+    end
+    return needed
+  end
+  if arr.assignments then
+    for _, a in ipairs(arr.assignments) do
+      local node = component.proxy(a.address)
+      local workOk, hasWork = pcall(node.hasWork)
+      if workOk and hasWork then
+        local reqOk, req = pcall(node.getRequiredCondensate)
+        local consOk, cons = pcall(node.getConsumedCondensate)
+        if reqOk and type(req) == "table" then
+          cons = (consOk and type(cons) == "table") and cons or {}
+          for fluidName, reqAmt in pairs(req) do
+            local rem = math.max(0, reqAmt - (cons[fluidName] or 0))
+            if rem > 0 then
+              needed[fluidName] = (needed[fluidName] or 0) + rem
+            end
+          end
+        end
+      end
+    end
+  end
+  return needed
+end
+
 local function computeReservedCondensate(excludeArray)
   local reserved = {}
   for _, arr in ipairs(arrays) do
-    if arr ~= excludeArray then
-      if arr.state == "STARTING" and arr.recipe then
-        for _, fluid in ipairs(arr.recipe.fluids) do
-          reserved[fluid.entangledName] = (reserved[fluid.entangledName] or 0) + (fluid.amountPerCopy * arr.recipe.copies)
-        end
-      elseif arr.state == "CRAFTING" and arr.assignments then
-        for _, a in ipairs(arr.assignments) do
-          local node = component.proxy(a.address)
-          local workOk, hasWork = pcall(node.hasWork)
-          if workOk and hasWork then
-            local reqOk, req = pcall(node.getRequiredCondensate)
-            local consOk, cons = pcall(node.getConsumedCondensate)
-            if reqOk and type(req) == "table" then
-              cons = (consOk and type(cons) == "table") and cons or {}
-              for fluidName, reqAmt in pairs(req) do
-                local rem = math.max(0, reqAmt - (cons[fluidName] or 0))
-                if rem > 0 then
-                  reserved[fluidName] = (reserved[fluidName] or 0) + rem
-                end
+    -- Only actively CRAFTING arrays (whose Diode is open) reserve condensate in bec_storage.
+    -- Arrays parked in WAITING_CONDENSATE keep 0 nanites & closed Diodes so they never block ready recipes.
+    if arr ~= excludeArray and arr.state == "CRAFTING" and arr.assignments then
+      for _, a in ipairs(arr.assignments) do
+        local node = component.proxy(a.address)
+        local workOk, hasWork = pcall(node.hasWork)
+        if workOk and hasWork then
+          local reqOk, req = pcall(node.getRequiredCondensate)
+          local consOk, cons = pcall(node.getConsumedCondensate)
+          if reqOk and type(req) == "table" then
+            cons = (consOk and type(cons) == "table") and cons or {}
+            for fluidName, reqAmt in pairs(req) do
+              local rem = math.max(0, reqAmt - (cons[fluidName] or 0))
+              if rem > 0 then
+                reserved[fluidName] = (reserved[fluidName] or 0) + rem
               end
             end
           end
@@ -818,13 +845,14 @@ local function computeReservedCondensate(excludeArray)
   return reserved
 end
 
-local function condensateGateOpen(storage, recipe, excludeArray)
+local function condensateGateOpenForArray(storage, arr)
   local ok, condensate = pcall(storage.getStoredCondensate)
   if not ok or not condensate then return false end
-  local reserved = computeReservedCondensate(excludeArray)
-  for _, fluid in ipairs(recipe.fluids) do
-    local available = (condensate[fluid.entangledName] or 0) - (reserved[fluid.entangledName] or 0)
-    if available < fluid.amountPerCopy * recipe.copies then return false end
+  local reserved = computeReservedCondensate(arr)
+  local needed = getArrayNeededCondensate(arr)
+  for fluidName, reqAmt in pairs(needed) do
+    local available = (condensate[fluidName] or 0) - (reserved[fluidName] or 0)
+    if available < reqAmt then return false end
   end
   return true
 end
@@ -1383,7 +1411,28 @@ local function setArrayError(arr, message)
   sendDiscordMessage("[" .. arr.name .. "] ERROR: " .. message, true)
 end
 
--- Per-array tick (CRAFTING & FINISHING)
+-- Per-array tick (WAITING_CONDENSATE, CRAFTING, FINISHING)
+
+local function tickWaitingCondensateArray(arr, storage)
+  if not condensateGateOpenForArray(storage, arr) then return end
+
+  local diodeOk, diodeErr
+  if arr.recipe then
+    diodeOk, diodeErr = setDiodeFiltersForRecipe(arr, arr.recipe)
+  else
+    diodeOk, diodeErr = setDiodeFiltersFromNodes(arr, arr.assignments)
+  end
+  if not diodeOk then
+    setArrayError(arr, diodeErr)
+    return
+  end
+
+  arr.referenceAddress = electReference(activeNodes(arr.assignments))
+  arr.state = "CRAFTING"
+  arr.swapFailureSeconds = 0
+  renderDirty = true
+  log(LEVEL.INFO, string.format("[%s] Condensate ready -> starting craft.", arr.name))
+end
 
 local function tickCraftingArray(arr)
   local refNode = arr.referenceAddress and component.proxy(arr.referenceAddress) or nil
@@ -1570,50 +1619,42 @@ local function tickDispatcher(storage)
       return
     end
 
-    idleArr.recipe = recipe
-    idleArr.batchStartUptime = computer.uptime()
-    idleArr.state = "WAITING_CONDENSATE"
-    dispatcher.activeArray = idleArr
-    dispatcher.state = "WAITING_CONDENSATE"
-    dispatcher.phase = idleArr.name .. ": waiting condensate"
-    log(LEVEL.INFO, string.format("[%s] %s x%d (%d copies)", idleArr.name, recipe.name, recipe.outputCount, recipe.copies))
-    renderDirty = true
-
-  elseif dispatcher.state == "WAITING_CONDENSATE" then
-    local arr = dispatcher.activeArray
-    if not condensateGateOpen(storage, arr.recipe, arr) then return end
-
-    local diodeOk, diodeErr = setDiodeFiltersForRecipe(arr, arr.recipe)
-    if not diodeOk then
-      setArrayError(arr, diodeErr)
-      dispatcher.activeArray = nil
+    -- Immediately start IO Nodes on idleArr (with Diode closed & 0 nanites) so items drain out
+    -- of the shared Input Subnet right away, avoiding head-of-line blocking if condensate isn't ready yet!
+    local closeOk, closeErr = setDiodeRecipeFilters(idleArr, {})
+    if not closeOk then
+      setArrayError(idleArr, closeErr)
       dispatcher.state = "IDLE"
       return
     end
 
-    arr.assignments = splitParallels(arr.recipe.copies, arr.ioNodes)
-    for _, a in ipairs(arr.assignments) do
+    idleArr.recipe = recipe
+    idleArr.batchStartUptime = computer.uptime()
+    idleArr.assignments = splitParallels(recipe.copies, idleArr.ioNodes)
+    for _, a in ipairs(idleArr.assignments) do
       local node = component.proxy(a.address)
       local minOk = pcall(node.setMinParallel, a.count)
       local maxOk = pcall(node.setMaxParallel, a.count)
       if not minOk or not maxOk then
-        log(LEVEL.WARN, arr.name .. " " .. a.address .. " failed to set parallels to " .. a.count)
+        log(LEVEL.WARN, idleArr.name .. " " .. a.address .. " failed to set parallels to " .. a.count)
       end
     end
 
-    arr.pendingNodes = {}
-    for _, a in ipairs(arr.assignments) do
-      arr.pendingNodes[a.address] = true
+    idleArr.pendingNodes = {}
+    for _, a in ipairs(idleArr.assignments) do
+      idleArr.pendingNodes[a.address] = true
       if not pcall(component.proxy(a.address).setWorkAllowed, true) then
-        log(LEVEL.WARN, arr.name .. " " .. a.address .. " failed to enable work.")
+        log(LEVEL.WARN, idleArr.name .. " " .. a.address .. " failed to enable work.")
       end
     end
 
-    arr.startDeadline = computer.uptime() + NODE_STARTUP_TIMEOUT
-    arr.state = "STARTING"
+    idleArr.startDeadline = computer.uptime() + NODE_STARTUP_TIMEOUT
+    idleArr.state = "STARTING"
+    dispatcher.activeArray = idleArr
     dispatcher.state = "STARTING"
-    dispatcher.phase = arr.name .. ": starting " .. #arr.assignments .. " nodes"
-    log(LEVEL.DEBUG, string.format("[%s] Starting %d IO Node(s).", arr.name, #arr.assignments))
+    dispatcher.phase = idleArr.name .. ": starting " .. #idleArr.assignments .. " nodes"
+    log(LEVEL.INFO, string.format("[%s] %s x%d (%d copies) -> loading %d node(s)",
+      idleArr.name, recipe.name, recipe.outputCount, recipe.copies, #idleArr.assignments))
     renderDirty = true
 
   elseif dispatcher.state == "STARTING" then
@@ -1643,9 +1684,10 @@ local function tickDispatcher(storage)
         sendDiscordMessage("Dispatcher HALTED: " .. msg, true)
       end
 
-      -- Move arr into CRAFTING regardless so its active craft is supervised!
+      -- Park arr in per-array WAITING_CONDENSATE (0 nanites = safely frozen at 0% until condensate is ready).
+      -- If condensate is already ready, tickWaitingCondensateArray promotes it to CRAFTING immediately!
       arr.referenceAddress = electReference(activeNodes(arr.assignments))
-      arr.state = "CRAFTING"
+      arr.state = "WAITING_CONDENSATE"
       arr.swapFailureSeconds = 0
       dispatcher.activeArray = nil
       renderDirty = true
@@ -2193,29 +2235,40 @@ local function startup()
     if #resumed > 0 then
       resumedAny = true
       log(LEVEL.WARN, string.format("[%s] Resuming %d in-progress IO Node(s).", arr.name, #resumed))
-      local dOk, dErr = setDiodeFiltersFromNodes(arr, resumed)
-      if not dOk then
-        setArrayError(arr, dErr)
-      else
-        arr.assignments = resumed
-        arr.resumed = true
-        arr.batchStartUptime = computer.uptime()
-        arr.referenceAddress = electReference(activeNodes(resumed))
-        -- Sync currently loaded nanite state from the observation array via its reference node
-        if arr.referenceAddress then
-          local ref = component.proxy(arr.referenceAddress)
-          local tOk, pTier = pcall(ref.getProvidedTier)
-          local nOk, pAmt = pcall(ref.getAvailableNanites)
-          if tOk and pTier and pTier.tier and nOk and pAmt and pAmt > 0 then
-            arr.providedTier = pTier.tier
-            arr.providedNanites = pAmt
-            local rPat = nanitePattern(pTier.tier)
-            local estPerRun = rPat and (rPat.nanitesPerRun or (rPat.outputPerCraft >= 64 and rPat.outputPerCraft)) or 2560
-            arr.providedRuns = math.max(1, math.floor(pAmt / estPerRun + 0.5))
-            arr.currentTier = pTier.name and (TIER_DISPLAY_NAMES[pTier.name] or pTier.name) or ("T" .. pTier.tier)
-          end
+      arr.assignments = resumed
+      arr.resumed = true
+      arr.batchStartUptime = computer.uptime()
+      arr.referenceAddress = electReference(activeNodes(resumed))
+
+      local isParkedAtZero = false
+      if arr.referenceAddress then
+        local ref = component.proxy(arr.referenceAddress)
+        local tOk, pTier = pcall(ref.getProvidedTier)
+        local nOk, pAmt = pcall(ref.getAvailableNanites)
+        local pOk, prog = pcall(ref.getWorkProgress)
+        if tOk and pTier and pTier.tier and nOk and pAmt and pAmt > 0 then
+          arr.providedTier = pTier.tier
+          arr.providedNanites = pAmt
+          local rPat = nanitePattern(pTier.tier)
+          local estPerRun = rPat and (rPat.nanitesPerRun or (rPat.outputPerCraft >= 64 and rPat.outputPerCraft)) or 2560
+          arr.providedRuns = math.max(1, math.floor(pAmt / estPerRun + 0.5))
+          arr.currentTier = pTier.name and (TIER_DISPLAY_NAMES[pTier.name] or pTier.name) or ("T" .. pTier.tier)
+        elseif pOk and (prog or 0) == 0 and (not nOk or (pAmt or 0) == 0) then
+          isParkedAtZero = true
         end
-        arr.state = "CRAFTING"
+      end
+
+      if isParkedAtZero then
+        setDiodeRecipeFilters(arr, {})
+        arr.state = "WAITING_CONDENSATE"
+        log(LEVEL.INFO, string.format("[%s] Resumed parked at 0%% -> WAITING_CONDENSATE.", arr.name))
+      else
+        local dOk, dErr = setDiodeFiltersFromNodes(arr, resumed)
+        if not dOk then
+          setArrayError(arr, dErr)
+        else
+          arr.state = "CRAFTING"
+        end
       end
     end
   end
@@ -2253,8 +2306,11 @@ while true do
       end
     end
 
-    -- 1. Advance all active arrays
+    -- 1. Advance all active arrays (WAITING_CONDENSATE -> CRAFTING -> FINISHING)
     for _, arr in ipairs(arrays) do
+      if arr.state == "WAITING_CONDENSATE" then
+        tickWaitingCondensateArray(arr, storage)
+      end
       if arr.state == "CRAFTING" then
         tickCraftingArray(arr)
       end
