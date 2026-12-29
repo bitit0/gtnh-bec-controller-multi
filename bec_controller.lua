@@ -21,7 +21,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.4-multi"
+local VERSION = "4.4.1-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -254,8 +254,8 @@ local function render(force)
     local line = string.format("%s | %s | %s | %s | %s",
       padRight(arr.name, 9),
       padRight(stateLabel, 10),
-      padRight(recipeStr, 26),
-      padRight(tierStr, 20),
+      padRight(recipeStr, 40),
+      padRight(tierStr, 22),
       progStr
     )
     pcall(gpu.setForeground, stateColor)
