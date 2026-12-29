@@ -20,7 +20,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.1-multi"
+local VERSION = "4.2-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -626,6 +626,14 @@ local function extractNanitesForArray(arr, keepOpen, forceExpectItems)
   arr.providedNanites = 0
   arr.lentItems = nil
   arr.currentTier = nil
+  if oldLent then
+    for _, other in ipairs(arrays) do
+      if other.markerDeferredKey and (oldLent[other.markerDeferredKey] or 0) > 0 then
+        other.markerDeferredKey = nil
+        other.markerWarned = nil
+      end
+    end
+  end
   if not keepOpen then closeNaniteBus(arr) end
   return true, oldTier, oldLent
 end
@@ -980,8 +988,9 @@ end
 -- Auto-discovers the 10-pattern Nanite Dual Interface (via OC Adapter) so we can read each
 -- pattern's exact inputs and dynamically edit input counts via setInterfacePatternInput().
 local function scanNaniteDualInterface()
-  local bestAddr, bestSlots, bestCount = nil, nil, 0
+  local bestAddr, bestSlots, bestCount, scannedCount = nil, nil, 0, 0
   for address in component.list("fluid_interface", true) do
+    scannedCount = scannedCount + 1
     local proxy = component.proxy(address)
     local found, count = {}, 0
     for slot = 1, 36 do
@@ -1048,7 +1057,7 @@ local function scanNaniteDualInterface()
   end
 
   if not bestAddr or not bestSlots[1] then
-    fatalError("Could not find the Nanite Dual Interface (patterns labelled '1'..'10') - place an OC Adapter touching it and connect OC cable.")
+    fatalError(string.format("Could not find the 10-pattern Nanite Dual Interface (scanned %d fluid_interface(s)). Place an OC Adapter touching the full-block Dual Interface holding patterns labelled '1'..'10'.", scannedCount))
   end
   naniteDualInterfaceAddr = bestAddr
   naniteSlots = bestSlots
@@ -1092,7 +1101,7 @@ local function applyPatternInputSizes(tier, sizesByIndex)
     nanitePatterns[tier] = nil
     os.sleep(PATTERN_EDIT_SETTLE)
   end
-  return true
+  return true, nil, changed
 end
 
 local function getSubnetStockMap()
@@ -1252,7 +1261,7 @@ end
 
 -- Pushes an exact edited pattern plan into `arr` (assumes Toggle Bus is open or opens it).
 local function pushPlannedPattern(arr, tier, sizes, lent, totalNanites, tierName, busAlreadyOpen)
-  local editOk, editErr = applyPatternInputSizes(tier, sizes)
+  local editOk, editErr, patternChanged = applyPatternInputSizes(tier, sizes)
   if not editOk then
     if busAlreadyOpen then closeNaniteBus(arr) end
     return false, editErr
@@ -1262,6 +1271,13 @@ local function pushPlannedPattern(arr, tier, sizes, lent, totalNanites, tierName
     if not openOk then return false, openErr end
   end
   local reqOk, reqErr = requestOneNanitePattern(tier)
+  -- Low-TPS safety retry: AE2 can take a couple extra ticks to refresh an edited pattern
+  if not reqOk and patternChanged then
+    log(LEVEL.DEBUG, string.format("Retrying T%d craft after pattern edit (AE2 refresh)...", tier))
+    os.sleep(0.25)
+    nanitePatterns[tier] = nil
+    reqOk, reqErr = requestOneNanitePattern(tier)
+  end
   local actualCount = routingItemCount()
   closeNaniteBus(arr)
   if not reqOk then return false, reqErr end
@@ -1271,6 +1287,8 @@ local function pushPlannedPattern(arr, tier, sizes, lent, totalNanites, tierName
   arr.providedNanites = (actualCount and actualCount > 0) and actualCount or totalNanites
   arr.currentTier = tierName or ("T" .. tostring(tier))
   arr.pipelineDeferred = false
+  arr.markerDeferredKey = nil
+  arr.markerWarned = nil
   arr.swapFailureSeconds = 0
   renderDirty = true
   return true
@@ -1420,6 +1438,23 @@ local function supplyNanitesForArray(arr, required)
     arr.pipelineDeferred = false
   end
 
+  -- Fast zero-overhead skip if politely waiting for a scarce lower-tier marker nanite
+  if not pipelined and arr.providedTier == nil and arr.markerDeferredKey then
+    local markerHeldByPeer = false
+    for _, peer in ipairs(arrays) do
+      if peer ~= arr and peer.lentItems and (peer.lentItems[arr.markerDeferredKey] or 0) > 0 then
+        markerHeldByPeer = true
+        break
+      end
+    end
+    if markerHeldByPeer then
+      arr.swapFailureSeconds = 0
+      return true
+    end
+    arr.markerDeferredKey = nil
+    arr.markerWarned = nil
+  end
+
   local oldTier = arr.providedTier
 
   -- Step 1: Extract old tier from arr
@@ -1539,6 +1574,34 @@ local function supplyNanitesForArray(arr, required)
   else
     -- T1-T7: Exact dynamic allocation (`min(30720, floor(total / k))`, markers stay 1!)
     local totalMap = getTotalOwnedMap(subnetMap)
+
+    -- Graceful fallback when not enough lower-tier marker nanites exist for all arrays concurrently
+    for _, inp in ipairs(slotInfo.inputs) do
+      if inp.isMarker and (subnetMap[inp.key] or 0) < 1 then
+        local owned = totalMap[inp.key] or 0
+        if owned > 0 then
+          if busOpen then closeNaniteBus(arr) end
+          if not arr.markerWarned then
+            local needMore = math.max(1, #arrays - owned)
+            log(LEVEL.WARN, string.format("Only %d T%d nanites in subnet - need %d more nanites to run all %d arrays concurrently",
+              owned, tier, needMore, #arrays))
+            arr.markerWarned = true
+          end
+          arr.currentTier = "Wait T" .. tostring(tier)
+          arr.markerDeferredKey = inp.key
+          arr.swapFailureSeconds = 0
+          renderDirty = true
+          if oldTier and oldTier ~= tier then
+            if isPipelinedTier(oldTier) then clearPipelineDeferrals() else topUpArraysOnTier(oldTier, arr) end
+          end
+          return true
+        else
+          if busOpen then closeNaniteBus(arr) end
+          return false, string.format("missing %s (T%d marker) in Nanite Subnet", inp.label or inp.key, tier)
+        end
+      end
+    end
+
     local sizes, lent, totalN = computeSplitPlan(tier, arr, totalMap, true)
     if not sizes then
       if busOpen then closeNaniteBus(arr) end
@@ -2310,15 +2373,21 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
 
   if anyNodeHasNanites() then
     log(LEVEL.DEBUG, "Clearing leftover nanites before auto-discovery...")
-    for _, rs in ipairs(allRedstones) do
+    for pass = 1, 2 do
       if not anyNodeHasNanites() then break end
-      setRedstoneOutput(rs, nil, nil, true)
-      os.sleep(TOGGLE_BUS_EMPTY_SETTLE)
-      pcall(extractNanitesRaw)
-      setRedstoneOutput(rs, nil, nil, false)
-      os.sleep(0.15)
+      for _, rs in ipairs(allRedstones) do
+        if not anyNodeHasNanites() then break end
+        setRedstoneOutput(rs, nil, nil, true)
+        os.sleep(0.45)
+        pcall(extractNanitesRaw)
+        setRedstoneOutput(rs, nil, nil, false)
+        os.sleep(0.15)
+      end
+      poll(1.5, 0.1, function() return not anyNodeHasNanites() end)
     end
-    poll(1.5, 0.1, function() return not anyNodeHasNanites() end)
+    if anyNodeHasNanites() then
+      log(LEVEL.WARN, "Some IO Nodes still report nanites after 2 cleanup passes - proceeding with probe.")
+    end
   end
 
   -- Set Tier 1 probe pattern inputs to 1 so auto-discovery only moves 1 nanite per input
@@ -2342,6 +2411,22 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
   local claimedNodes = {}
   local routingIf, inputIf
 
+  -- Snapshot probe-item counts on both me_interface blocks before probing so routingIf
+  -- detection stays 100% accurate even if the Input Subnet currently holds Carbon Nanites.
+  local function countProbeItemInIface(ifAddr)
+    local ok, items = pcall(component.proxy(ifAddr).getItemsInNetwork)
+    if not ok or type(items) ~= "table" then return 0 end
+    local sum = 0
+    for _, item in ipairs(items) do
+      if item.name == probePattern.itemName and item.damage == probePattern.itemDamage then
+        sum = sum + (item.size or 0)
+      end
+    end
+    return sum
+  end
+  local ifaceBefore = {}
+  for _, ifAddr in ipairs(allIfaces) do ifaceBefore[ifAddr] = countProbeItemInIface(ifAddr) end
+
   for _, rs in ipairs(allRedstones) do
     if #foundGroups >= #allDiodes then break end
 
@@ -2352,19 +2437,18 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
     end)
 
     if completed then
-      -- Identify which me_interface is the Nanite Routing Subnet (sees the Tier-1 probe nanites!)
+      -- Identify which me_interface is the Nanite Routing Subnet (count increased by probe nanites!)
       if not routingIf then
         for _, ifAddr in ipairs(allIfaces) do
-          local ok, items = pcall(component.proxy(ifAddr).getItemsInNetwork)
-          if ok and type(items) == "table" then
-            for _, item in ipairs(items) do
-              if item.name == probePattern.itemName and item.damage == probePattern.itemDamage and (item.size or 0) > 0 then
-                routingIf = ifAddr
-                break
-              end
-            end
+          if countProbeItemInIface(ifAddr) > (ifaceBefore[ifAddr] or 0) then
+            routingIf = ifAddr
+            break
           end
-          if routingIf then break end
+        end
+        if not routingIf then
+          for _, ifAddr in ipairs(allIfaces) do
+            if countProbeItemInIface(ifAddr) > 0 then routingIf = ifAddr; break end
+          end
         end
         if routingIf then
           for _, ifAddr in ipairs(allIfaces) do
@@ -2525,6 +2609,23 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
     })
     log(LEVEL.INFO, string.format("%s: %d IO Nodes, Diode %s (~%dm away), ToggleRS %s",
       name, #grp.ioNodes, grp.diode:sub(1, 6), grp.diodeDist or 0, grp.naniteRedstone:sub(1, 6)))
+    if #grp.ioNodes ~= 16 then
+      log(LEVEL.WARN, string.format("%s discovered %d IO Node(s) (expected 16) - check Line-of-Sight hatches & OC cables.", name, #grp.ioNodes))
+    end
+    if (grp.diodeDist or 0) > 80 then
+      log(LEVEL.WARN, string.format("%s paired with Diode %s (%dm away) - make sure each Maxwell Gate is built closest to its own Observation Array.", name, grp.diode:sub(1, 6), grp.diodeDist))
+    end
+  end
+
+  local unclaimedNodes = 0
+  for _, addr in ipairs(allNodes) do
+    if not claimedNodes[addr] then
+      unclaimedNodes = unclaimedNodes + 1
+      log(LEVEL.WARN, "Unclaimed IO Node (did not respond to any Toggle Bus): " .. addr)
+    end
+  end
+  if unclaimedNodes > 0 then
+    log(LEVEL.WARN, unclaimedNodes .. " IO Node(s) were not matched to any Observation Array.")
   end
 
   if hasAnyInProgress then
