@@ -21,7 +21,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.4.1-multi"
+local VERSION = "4.4.2-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -48,6 +48,7 @@ local PROBE_NODE_TIMEOUT = 2.0
 local REDSTONE_PULSE_DURATION = 0.2
 local TICK_INTERVAL = 0.25
 local INPUT_SETTLE_TIME = 0.5
+local NO_MATCH_RETRY_INTERVAL = 5
 local NODE_STARTUP_TIMEOUT = 30
 local TIER_SWAP_FAILURE_TIMEOUT = 30
 local IO_PORT_SLOT = 7
@@ -111,6 +112,8 @@ local dispatcher = {
   phase = "Starting up",
   activeArray = nil,
   settleUntil = nil,
+  lastSettledCount = nil,
+  lastMatchError = nil,
   needsDriveReturn = false,
   lastInputPoll = 0,
   haltReason = nil,
@@ -755,7 +758,7 @@ local function tryIdentifyRecipe()
   if not matched then
     local described = {}
     for key, amount in pairs(stock) do table.insert(described, key .. " x" .. amount) end
-    return nil, "Input Subnet has items but no recipe pattern matches (possible mixed recipe): " .. table.concat(described, ", "), true
+    return nil, "Input Subnet has items but no recipe pattern matches (possible mixed recipe): " .. table.concat(described, ", "), "retry"
   end
 
   local output = matched.outputs and matched.outputs[1]
@@ -2292,6 +2295,7 @@ local function tickDispatcher(storage)
     if count and count > 0 then
       dispatcher.state = "SETTLING"
       dispatcher.settleUntil = now + INPUT_SETTLE_TIME
+      dispatcher.lastSettledCount = count
       dispatcher.phase = "Settling input items"
       renderDirty = true
     end
@@ -2304,10 +2308,29 @@ local function tickDispatcher(storage)
       return
     end
 
-    local recipe, err, isFatal = tryIdentifyRecipe()
+    -- If items are still arriving from the Pending IO Port, keep settling until the count stabilizes
+    if not dispatcher.lastMatchError then
+      local curCount = inputItemCount()
+      if curCount and curCount > (dispatcher.lastSettledCount or 0) then
+        dispatcher.lastSettledCount = curCount
+        dispatcher.settleUntil = computer.uptime() + INPUT_SETTLE_TIME
+        return
+      end
+    end
+
+    local recipe, err, errKind = tryIdentifyRecipe()
     if not recipe then
-      if err then
-        if isFatal then
+      if errKind == "retry" then
+        if dispatcher.lastMatchError ~= err then
+          log(LEVEL.WARN, err .. " (retrying every " .. NO_MATCH_RETRY_INTERVAL .. "s)")
+          sendDiscordMessage("Dispatcher waiting: " .. err .. " (retrying every " .. NO_MATCH_RETRY_INTERVAL .. "s)", true)
+          dispatcher.lastMatchError = err
+        end
+        dispatcher.settleUntil = computer.uptime() + NO_MATCH_RETRY_INTERVAL
+        dispatcher.phase = "No pattern match (retrying every " .. NO_MATCH_RETRY_INTERVAL .. "s)"
+        renderDirty = true
+      elseif err then
+        if errKind == true then
           dispatcher.state = "HALTED"
           dispatcher.haltReason = err
           setDispatcherPhase("HALTED: " .. err)
@@ -2318,9 +2341,18 @@ local function tickDispatcher(storage)
           dispatcher.state = "IDLE"
         end
       else
+        if dispatcher.lastMatchError then
+          log(LEVEL.INFO, "Input Subnet cleared -> resuming dispatcher.")
+          dispatcher.lastMatchError = nil
+        end
         dispatcher.state = "IDLE"
       end
       return
+    end
+
+    if dispatcher.lastMatchError then
+      log(LEVEL.INFO, "Input Subnet recipe matched on retry (" .. recipe.name .. ") -> resuming dispatcher.")
+      dispatcher.lastMatchError = nil
     end
 
     -- Immediately start IO Nodes on idleArr (with Diode closed & 0 nanites) so items drain out
