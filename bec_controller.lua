@@ -20,7 +20,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.2-multi"
+local VERSION = "4.3-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -184,6 +184,7 @@ local recentLines = {}
 local timeOffset
 local lastRenderUptime = 0
 local renderDirty = true
+local liveRenderOnLog = true
 
 local gpu
 do
@@ -312,6 +313,7 @@ local function log(level, message)
     table.insert(recentLines, level == LEVEL.INFO and message or ("[" .. LEVEL_NAMES[level] .. "] " .. message))
     while #recentLines > MAX_RECENT_LINES do table.remove(recentLines, 1) end
     renderDirty = true
+    if liveRenderOnLog then render(true) end
   end
 end
 
@@ -2372,11 +2374,12 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
   end
 
   if anyNodeHasNanites() then
-    log(LEVEL.DEBUG, "Clearing leftover nanites before auto-discovery...")
+    log(LEVEL.INFO, "Clearing leftover nanites from arrays before probing...")
     for pass = 1, 2 do
       if not anyNodeHasNanites() then break end
-      for _, rs in ipairs(allRedstones) do
+      for rsIdx, rs in ipairs(allRedstones) do
         if not anyNodeHasNanites() then break end
+        setDispatcherPhase(string.format("Auto-discovery: clearing nanites (pass %d/2, RS %d/%d)", pass, rsIdx, #allRedstones))
         setRedstoneOutput(rs, nil, nil, true)
         os.sleep(0.45)
         pcall(extractNanitesRaw)
@@ -2390,6 +2393,7 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
     end
   end
 
+  setDispatcherPhase("Auto-discovery: preparing Tier-1 probe...")
   -- Set Tier 1 probe pattern inputs to 1 so auto-discovery only moves 1 nanite per input
   local pEditOk, pEditErr = applyPatternInputSizes(1, {})
   if not pEditOk then fatalError("auto-discovery could not set Tier 1 probe size: " .. tostring(pEditErr)) end
@@ -2427,9 +2431,10 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
   local ifaceBefore = {}
   for _, ifAddr in ipairs(allIfaces) do ifaceBefore[ifAddr] = countProbeItemInIface(ifAddr) end
 
-  for _, rs in ipairs(allRedstones) do
+  for rsIdx, rs in ipairs(allRedstones) do
     if #foundGroups >= #allDiodes then break end
 
+    setDispatcherPhase(string.format("Auto-discovery: testing RS %d/%d (found %d/%d arrays)", rsIdx, #allRedstones, #foundGroups, #allDiodes))
     setRedstoneOutput(rs, nil, nil, true)
     local completed = poll(PROBE_RS_WAIT, TOGGLE_BUS_POLL_INTERVAL, function()
       local ok, done = pcall(job.isDone)
@@ -2437,6 +2442,7 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
     end)
 
     if completed then
+      setDispatcherPhase(string.format("Auto-discovery: scanning IO Nodes for Toggle Bus #%d/%d...", #foundGroups + 1, #allDiodes))
       -- Identify which me_interface is the Nanite Routing Subnet (count increased by probe nanites!)
       if not routingIf then
         for _, ifAddr in ipairs(allIfaces) do
@@ -2482,6 +2488,7 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
       end
 
       -- Extract probe nanites back into Main Nanite Subnet before closing Toggle Bus
+      setDispatcherPhase(string.format("Auto-discovery: extracting probe nanites (#%d/%d)...", #foundGroups + 1, #allDiodes))
       local exOk, exErr = extractNanitesRaw()
       setRedstoneOutput(rs, nil, nil, false)
       if not exOk then fatalError("auto-discovery extraction failed: " .. tostring(exErr)) end
@@ -2489,6 +2496,8 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
       if #groupNodes == 0 then
         fatalError("Toggle Bus " .. rs .. " accepted nanites but 0 IO Nodes reported them - check Line-of-Sight hatches.")
       end
+
+      log(LEVEL.INFO, string.format("Found Toggle Bus #%d/%d (%s): %d IO Node(s).", #foundGroups + 1, #allDiodes, rs:sub(1, 6), #groupNodes))
 
       poll(1.5, 0.1, function()
         for _, addr in ipairs(groupNodes) do
@@ -2509,6 +2518,7 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
     else
       -- Not a Toggle Bus (most likely inputRedstone); leave waiting `job` alive for the next rs!
       setRedstoneOutput(rs, nil, nil, false)
+      log(LEVEL.INFO, string.format("RS %d/%d (%s): not a Toggle Bus (skipped).", rsIdx, #allRedstones, rs:sub(1, 6)))
     end
   end
 
@@ -2526,6 +2536,7 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
   end
   if not inputRs then fatalError("Auto-discovery could not identify inputRedstone.") end
 
+  setDispatcherPhase(string.format("Auto-discovery: pairing %d Maxwell Gate(s)...", #allDiodes))
   -- Compute 3D centroid of each group's IO Nodes and pair each group with its closest bec_diode
   for _, grp in ipairs(foundGroups) do
     local sx, sy, sz, n = 0, 0, 0, 0
@@ -2806,6 +2817,7 @@ local function startup()
 
   local storageAddr, storage = firstComponent("bec_storage")
   if not storageAddr then fatalError("could not find bec_storage (Containment Field)") end
+  liveRenderOnLog = false
   setDispatcherPhase("Ready")
   return storage
 end
