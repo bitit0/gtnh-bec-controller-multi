@@ -4,14 +4,15 @@
 --   * 1 shared Pending Subnet + 1 shared Input Subnet (unchanged from original)
 --   * 1 shared Entangler + 1 shared Containment Field (bec_storage)
 --   * 1 dedicated Maxwell Gate (bec_diode) built alongside each Observation Array
---   * 1 shared Nanite Subnet with an ME Toggle Bus Router (10 patterns "1".."10",
---     Blocking Mode OFF, Fake Crafting Card, unit-chunk pattern size e.g. 2560 or 1024)
+--   * 1 shared Nanite Subnet with an ME Toggle Bus Router (10 patterns "1".."10"
+--     in a full-block Dual Interface + OC Adapter; live pattern input editing!)
 --   * 100% Zero-Config Auto-Discovery (no arrays.cfg required when each Maxwell Gate is
 --     built closest to its own Observation Array; cached in /home/data.cache and
 --     auto-rescanned whenever you Matter-Manipulator paste a new Observation Array!)
 --   * Optional /home/arrays.cfg override supported if you stack Maxwell Gates together
 --     or use ProjectRed bundled redstone.
---   * Dynamic nanite allocation (up to 30,720 per array, automatic split & in-place top-up)
+--   * Hybrid dynamic nanite allocation (up to 30,720 per array): exact live split for
+--     T1-T7, Grade-of-Service (GoS) cascade + per-tier SRTF for stacked T8-T10!
 -- Ctrl+Alt+C to exit.
 
 local component = require("component")
@@ -20,7 +21,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.3-multi"
+local VERSION = "4.4-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -95,7 +96,7 @@ local CONFIG_DEFAULTS = {
   { "discordWebhookURL", "" },
   { "errorPingUserID", "" },
   { "onlySendErrors", false },
-  { "pipelineMinTier", 8 }, -- Tiers >= this use SRTF pipelining (no split); set 11 to split all, 1 to pipeline all
+  { "pipelineMinTier", 8 }, -- Tiers >= this use GoS cascade + per-tier SRTF (no same-tier split); set 11 to split all, 1 to cascade all
 }
 
 local config = {}
@@ -627,6 +628,7 @@ local function extractNanitesForArray(arr, keepOpen, forceExpectItems)
   arr.providedTier = nil
   arr.providedNanites = 0
   arr.lentItems = nil
+  arr.lentEstimated = nil
   arr.currentTier = nil
   if oldLent then
     for _, other in ipairs(arrays) do
@@ -1286,6 +1288,7 @@ local function pushPlannedPattern(arr, tier, sizes, lent, totalNanites, tierName
 
   arr.providedTier = tier
   arr.lentItems = lent
+  arr.lentEstimated = nil
   arr.providedNanites = (actualCount and actualCount > 0) and actualCount or totalNanites
   arr.currentTier = tierName or ("T" .. tostring(tier))
   arr.pipelineDeferred = false
@@ -1404,11 +1407,324 @@ local function topUpArraysOnTier(freedTier, skipArr)
   end
 end
 
+-- Maps each pipelined nanite item key to its native tier (e.g. Universium=8, Eternity=9, Magmatter=10).
+local function buildPipelinedNativeTiers()
+  local minP = tonumber(config.pipelineMinTier) or 8
+  local native = {}
+  local allInputKeys = {}
+  for t = minP, NANITE_TIER_COUNT do
+    local s = naniteSlots[t]
+    if s then
+      for _, inp in ipairs(s.inputs) do allInputKeys[inp.key] = true end
+    end
+  end
+  -- Primary: exact match against each tier pattern's renamed output item key
+  for t = minP, NANITE_TIER_COUNT do
+    local s = naniteSlots[t]
+    if s and s.outputKey and allInputKeys[s.outputKey] then
+      native[s.outputKey] = t
+    end
+  end
+  -- Fallback: any remaining input key gets the highest pipelined tier pattern that includes it
+  for t = minP, NANITE_TIER_COUNT do
+    local s = naniteSlots[t]
+    if s then
+      for _, inp in ipairs(s.inputs) do
+        if not native[inp.key] then
+          local maxT = t
+          for t2 = t + 1, NANITE_TIER_COUNT do
+            local s2 = naniteSlots[t2]
+            if s2 then
+              for _, inp2 in ipairs(s2.inputs) do
+                if inp2.key == inp.key then maxT = t2; break end
+              end
+            end
+          end
+          native[inp.key] = maxT
+        end
+      end
+    end
+  end
+  return native
+end
+
+-- Grade-of-Service (GoS) Cascade + Per-Tier SRTF Scheduler for stacked endgame tiers (T8-T10):
+--   1. Within each active pipelined tier (T8, T9, T10), elects 1 SRTF winner (lowest remaining
+--      work, with 2% hysteresis) and defers same-tier contenders cleanly.
+--   2. Across different active pipelined tiers, lets T8, T9, and T10 run concurrently:
+--      - Reserves 1 of each pattern input in descending tier order (AE2 never allows size 0).
+--      - Pass A (Native Match): fills each active tier from its own native nanites first,
+--        keeping higher-tier nanites free in the subnet whenever total stock > 30,720.
+--      - Pass B (GoS Cascade Spill): spills unused/excess higher-tier nanites downward to the
+--        highest active tier below them (M -> T10 -> T9 -> T8; E -> T9 -> T8), capped at 30,720.
+--   3. Executes in 2 deadlock-free passes (extract only changed/losing arrays, then push in
+--      descending tier order) so unaffected tiers never pause.
+local function reconcilePipelinedTiers(triggerArr)
+  local minP = tonumber(config.pipelineMinTier) or 8
+
+  -- If any pipelined array resumed with estimated item breakdown, extract it once for exact ground truth
+  for _, a in ipairs(arrays) do
+    if a.lentEstimated and isPipelinedTier(a.providedTier) then
+      local exOk, exErr = extractNanitesForArray(a, false)
+      if not exOk then
+        log(LEVEL.WARN, "GoS resume-sync extract on " .. a.name .. " failed: " .. tostring(exErr))
+      end
+    end
+  end
+
+  local subnetMap, stockErr = getSubnetStockMap()
+  if not subnetMap then return false, stockErr end
+
+  -- 1. Collect contenders per pipelined tier & elect 1 SRTF winner per tier
+  local contendersByTier = {}
+  local hasAnyPipelined = false
+  for _, a in ipairs(arrays) do
+    local wt = (a.state == "CRAFTING") and (a.desiredTier or a.providedTier) or nil
+    if isPipelinedTier(wt) then
+      hasAnyPipelined = true
+      contendersByTier[wt] = contendersByTier[wt] or {}
+      table.insert(contendersByTier[wt], a)
+    elseif isPipelinedTier(a.providedTier) then
+      hasAnyPipelined = true
+    end
+  end
+  if not hasAnyPipelined then return true end
+
+  local winners = {}
+  local loserReason = {}
+  for t = minP, NANITE_TIER_COUNT do
+    local list = contendersByTier[t]
+    if list and #list > 0 then
+      local bestArr, bestWork = nil, math.huge
+      local incumbent, incWork = nil, math.huge
+      for _, a in ipairs(list) do
+        local w = remainingWork(a)
+        if w < bestWork then bestArr, bestWork = a, w end
+        if a.providedTier == t then incumbent, incWork = a, w end
+      end
+      local win = bestArr
+      if incumbent and incWork <= bestWork * 1.02 then
+        win = incumbent
+      end
+      winners[t] = win
+      for _, a in ipairs(list) do
+        if a ~= win then
+          loserReason[a] = { tier = t, reason = "same_tier" }
+        end
+      end
+    end
+  end
+
+  -- 2. Compute total pipelined pool (live subnet + all currently held pipelined arrays)
+  local avail = {}
+  for k, v in pairs(subnetMap) do avail[k] = v end
+  for _, a in ipairs(arrays) do
+    if isPipelinedTier(a.providedTier) and a.lentItems then
+      for k, v in pairs(a.lentItems) do
+        avail[k] = (avail[k] or 0) + v
+      end
+    end
+  end
+  local totalPool = {}
+  for k, v in pairs(avail) do totalPool[k] = v end
+
+  local nativeTier = buildPipelinedNativeTiers()
+
+  -- 3. Reserve slot-minimum 1 for each pattern input in descending tier order (T10 -> T8)
+  local activePlans = {}
+  local triggerMissingErr = nil
+  for t = NANITE_TIER_COUNT, minP, -1 do
+    local win = winners[t]
+    local slotInfo = win and naniteSlots[t] or nil
+    if win and slotInfo then
+      local canReserve = true
+      local missingInp = nil
+      for _, inp in ipairs(slotInfo.inputs) do
+        if (avail[inp.key] or 0) < 1 then
+          canReserve = false
+          missingInp = inp
+          break
+        end
+      end
+      if canReserve then
+        local sizes = {}
+        for _, inp in ipairs(slotInfo.inputs) do
+          sizes[inp.index] = 1
+          avail[inp.key] = (avail[inp.key] or 0) - 1
+        end
+        activePlans[t] = {
+          arr = win,
+          tier = t,
+          sizes = sizes,
+          remBudget = math.max(0, maxNanitesPerArray - #slotInfo.inputs),
+          needsPush = false,
+        }
+      else
+        if (totalPool[missingInp.key] or 0) < 1 then
+          local msg = string.format("missing %s in Nanite Subnet for T%d", missingInp.label or missingInp.key, t)
+          if win == triggerArr then
+            triggerMissingErr = msg
+          else
+            log(LEVEL.WARN, string.format("[%s] %s", win.name, msg))
+          end
+        else
+          loserReason[win] = { tier = t, reason = "stock" }
+        end
+      end
+    end
+  end
+
+  -- 4a. Pass A (Native Match): fill each active tier from its own native nanites first
+  for t = minP, NANITE_TIER_COUNT do
+    local plan = activePlans[t]
+    if plan and plan.remBudget > 0 then
+      local slotInfo = naniteSlots[t]
+      for _, inp in ipairs(slotInfo.inputs) do
+        if nativeTier[inp.key] == t and plan.remBudget > 0 then
+          local stock = avail[inp.key] or 0
+          if stock > 0 then
+            local add = math.min(plan.remBudget, stock)
+            plan.sizes[inp.index] = plan.sizes[inp.index] + add
+            plan.remBudget = plan.remBudget - add
+            avail[inp.key] = stock - add
+          end
+        end
+      end
+    end
+  end
+
+  -- 4b. Pass B (GoS Cascade Spill): spill unused/excess higher-tier nanites downward
+  for nt = minP + 1, NANITE_TIER_COUNT do
+    for t = nt - 1, minP, -1 do
+      local plan = activePlans[t]
+      if plan and plan.remBudget > 0 then
+        local slotInfo = naniteSlots[t]
+        for _, inp in ipairs(slotInfo.inputs) do
+          if nativeTier[inp.key] == nt and plan.remBudget > 0 then
+            local stock = avail[inp.key] or 0
+            if stock > 0 then
+              local add = math.min(plan.remBudget, stock)
+              plan.sizes[inp.index] = plan.sizes[inp.index] + add
+              plan.remBudget = plan.remBudget - add
+              avail[inp.key] = stock - add
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Finalize lent/total per active plan and detect which arrays actually need changing
+  local activeWinnerByArr = {}
+  local anyExtractOrPush = false
+  for t = minP, NANITE_TIER_COUNT do
+    local plan = activePlans[t]
+    if plan then
+      local lent, totalN = {}, 0
+      for _, inp in ipairs(naniteSlots[t].inputs) do
+        local sz = plan.sizes[inp.index]
+        lent[inp.key] = (lent[inp.key] or 0) + sz
+        totalN = totalN + sz
+      end
+      plan.lent = lent
+      plan.total = totalN
+      local a = plan.arr
+      activeWinnerByArr[a] = plan
+      if a.providedTier ~= t or allocationDiffers(a.lentItems, lent) then
+        plan.needsPush = true
+        anyExtractOrPush = true
+      end
+    end
+  end
+
+  -- 5. Execution Pass 1: Extract losing/preempted pipelined arrays & any changed winners
+  for _, a in ipairs(arrays) do
+    local plan = activeWinnerByArr[a]
+    if not plan then
+      if isPipelinedTier(a.providedTier) then
+        local oldT = a.providedTier
+        local exOk, exErr = extractNanitesForArray(a, false)
+        if not exOk then
+          log(LEVEL.WARN, "GoS cascade extract on " .. a.name .. " failed: " .. tostring(exErr))
+          if a == triggerArr then return false, exErr end
+        elseif loserReason[a] then
+          log(LEVEL.INFO, string.format("[%s] Yielded T%d (GoS/SRTF scheduling).", a.name, oldT))
+        end
+      end
+      local lr = loserReason[a]
+      if lr then
+        a.currentTier = "Wait T" .. tostring(lr.tier)
+        a.pipelineDeferred = lr.reason
+        a.swapFailureSeconds = 0
+        renderDirty = true
+      end
+    elseif plan.needsPush and a.providedTier ~= nil then
+      local exOk, exErr = extractNanitesForArray(a, false)
+      if not exOk then
+        log(LEVEL.WARN, "GoS cascade rebalance extract on " .. a.name .. " failed: " .. tostring(exErr))
+        if a == triggerArr then return false, exErr end
+        plan.needsPush = false
+      end
+    end
+  end
+
+  if not anyExtractOrPush then
+    if triggerMissingErr then return false, triggerMissingErr end
+    return true
+  end
+
+  -- 6. Execution Pass 2: Read live subnet stock and push winners in descending tier order
+  local liveStock, liveErr = getSubnetStockMap()
+  if not liveStock then return false, liveErr end
+
+  local triggerPushErr = nil
+  for t = NANITE_TIER_COUNT, minP, -1 do
+    local plan = activePlans[t]
+    if plan and plan.needsPush then
+      local slotInfo = naniteSlots[t]
+      local sizes, lent, totalN = {}, {}, 0
+      local canPush = true
+      local shortageKey = nil
+      for _, inp in ipairs(slotInfo.inputs) do
+        local live = liveStock[inp.key] or 0
+        if live < 1 then
+          canPush = false
+          shortageKey = inp.label or inp.key
+          break
+        end
+        local sz = math.min(plan.sizes[inp.index], live)
+        sizes[inp.index] = sz
+        lent[inp.key] = (lent[inp.key] or 0) + sz
+        totalN = totalN + sz
+      end
+      if not canPush then
+        local msg = string.format("missing %s in Nanite Subnet for T%d after extract", tostring(shortageKey), t)
+        if plan.arr == triggerArr then triggerPushErr = msg else log(LEVEL.WARN, "[" .. plan.arr.name .. "] " .. msg) end
+      else
+        local display = plan.arr.desiredTierName or ("T" .. tostring(t))
+        local pOk, pErr = pushPlannedPattern(plan.arr, t, sizes, lent, totalN, display, false)
+        if not pOk then
+          if plan.arr == triggerArr then triggerPushErr = pErr else log(LEVEL.WARN, "GoS cascade push on " .. plan.arr.name .. " failed: " .. tostring(pErr)) end
+        else
+          for k, v in pairs(lent) do
+            liveStock[k] = math.max(0, (liveStock[k] or 0) - v)
+          end
+          log(LEVEL.DEBUG, string.format("%s supplied T%d (%s, %d nanites, GoS cascade).", plan.arr.name, t, plan.arr.currentTier, plan.arr.providedNanites))
+        end
+      end
+    end
+  end
+
+  if triggerPushErr then return false, triggerPushErr end
+  if triggerMissingErr then return false, triggerMissingErr end
+  return true
+end
+
 -- Supplies `required` ({ tier, name }) to `arr` using exact dynamic pattern input editing:
 --   * Tiers < pipelineMinTier (default T1-T7): exact `min(30720, floor(total / k))` per array,
 --     keeping lower-tier marker inputs pinned at 1 and reallocating peers automatically.
---   * Tiers >= pipelineMinTier (default T8-T10): SRTF pipelining (no splitting; gives 100% of
---     available stacked stock up to 30,720 to the lowest-remaining-work array).
+--   * Tiers >= pipelineMinTier (default T8-T10): Grade-of-Service (GoS) Cascade + per-tier SRTF
+--     (1 SRTF winner per tier; T8/T9/T10 run concurrently, higher-tier nanites cascade down).
 local function supplyNanitesForArray(arr, required)
   local tier = required.tier
   if type(tier) ~= "number" or tier < 1 or tier > NANITE_TIER_COUNT then
@@ -1420,20 +1736,30 @@ local function supplyNanitesForArray(arr, required)
   local pipelined = isPipelinedTier(tier)
   local tierDisplay = required.name and (TIER_DISPLAY_NAMES[required.name] or required.name) or ("T" .. tostring(tier))
   arr.desiredTier = tier
+  arr.desiredTierName = tierDisplay
 
   -- Fast zero-overhead skip if already politely deferred to a higher-priority pipelined peer
   if pipelined and arr.providedTier == nil and arr.pipelineDeferred then
-    local myWork = remainingWork(arr)
-    local higherPriorityActive = false
-    for _, peer in ipairs(arrays) do
-      if peer ~= arr and peer.state == "CRAFTING" and isPipelinedTier(peer.providedTier) then
-        if remainingWork(peer) <= myWork * 1.02 then
-          higherPriorityActive = true
+    local stillBlocked = false
+    if arr.pipelineDeferred == "stock" then
+      for _, peer in ipairs(arrays) do
+        if peer ~= arr and peer.state == "CRAFTING" and isPipelinedTier(peer.providedTier) and peer.providedTier > tier then
+          stillBlocked = true
           break
         end
       end
+    else
+      local myWork = remainingWork(arr)
+      for _, peer in ipairs(arrays) do
+        if peer ~= arr and peer.state == "CRAFTING" and peer.providedTier == tier then
+          if remainingWork(peer) <= myWork * 1.02 then
+            stillBlocked = true
+            break
+          end
+        end
+      end
     end
-    if higherPriorityActive then
+    if stillBlocked then
       arr.swapFailureSeconds = 0
       return true
     end
@@ -1459,7 +1785,23 @@ local function supplyNanitesForArray(arr, required)
 
   local oldTier = arr.providedTier
 
-  -- Step 1: Extract old tier from arr
+  if pipelined then
+    -- If leaving a non-pipelined tier, extract it cleanly first so those lower nanites return
+    if oldTier ~= nil and not isPipelinedTier(oldTier) then
+      local ok, err = extractNanitesForArray(arr, false)
+      if not ok then return false, "extract old tier: " .. tostring(err) end
+    elseif oldTier ~= nil and oldTier ~= tier then
+      clearPipelineDeferrals()
+    end
+
+    local ok, err = reconcilePipelinedTiers(arr)
+    if oldTier and oldTier ~= tier and not isPipelinedTier(oldTier) then
+      topUpArraysOnTier(oldTier, arr)
+    end
+    return ok, err
+  end
+
+  -- Non-pipelined tiers (T1-T7): exact dynamic allocation (`min(30720, floor(total / k))`, markers stay 1!)
   local busOpen = false
   if oldTier ~= nil then
     local ok, err = extractNanitesForArray(arr, true)
@@ -1476,183 +1818,89 @@ local function supplyNanitesForArray(arr, required)
     return false, stockErr
   end
 
-  if pipelined then
-    -- T8-T10: SRTF Pipelining (no splitting, fills stacked inputs up to 30,720 total)
-    local neededKeys = {}
-    for _, inp in ipairs(slotInfo.inputs) do neededKeys[inp.key] = true end
+  local totalMap = getTotalOwnedMap(subnetMap)
 
-    -- Check if any active pipelined peer holds any overlapping nanite item
-    local overlappingPeers = {}
-    local minPeerWork = math.huge
-    for _, peer in ipairs(arrays) do
-      if peer ~= arr and peer.state == "CRAFTING" and isPipelinedTier(peer.providedTier) and peer.lentItems then
-        local overlaps = false
-        for k, v in pairs(peer.lentItems) do
-          if v > 0 and neededKeys[k] then overlaps = true; break end
-        end
-        if overlaps then
-          table.insert(overlappingPeers, peer)
-          local pw = remainingWork(peer)
-          if pw < minPeerWork then minPeerWork = pw end
-        end
-      end
-    end
-
-    -- Check whether subnet already has enough for full 30,720 cap without disturbing peers
-    local availSum = 0
-    local allInputsPresent = true
-    for _, inp in ipairs(slotInfo.inputs) do
-      local c = subnetMap[inp.key] or 0
-      if c < 1 then allInputsPresent = false end
-      availSum = availSum + c
-    end
-
-    if #overlappingPeers > 0 and (not allInputsPresent or availSum < maxNanitesPerArray) then
-      local myWork = remainingWork(arr)
-      if myWork < minPeerWork * 0.98 then
-        if busOpen then
-          closeNaniteBus(arr)
-          busOpen = false
-        end
-        for _, peer in ipairs(overlappingPeers) do
-          if remainingWork(peer) > myWork then
-            local pTier = peer.providedTier
-            log(LEVEL.INFO, string.format("[%s] Preempting %s (T%d) for shorter remaining work.", arr.name, peer.name, pTier))
-            local exOk, exErr = extractNanitesForArray(peer, false)
-            if not exOk then
-              log(LEVEL.WARN, "preempt extract on " .. peer.name .. " failed: " .. tostring(exErr))
-            else
-              peer.currentTier = "Wait T" .. tostring(pTier)
-              peer.pipelineDeferred = true
-              peer.swapFailureSeconds = 0
-              renderDirty = true
-            end
-          end
-        end
-        subnetMap, stockErr = getSubnetStockMap()
-        if not subnetMap then return false, stockErr end
-      else
+  -- Graceful fallback when not enough lower-tier marker nanites exist for all arrays concurrently
+  for _, inp in ipairs(slotInfo.inputs) do
+    if inp.isMarker and (subnetMap[inp.key] or 0) < 1 then
+      local owned = totalMap[inp.key] or 0
+      if owned > 0 then
         if busOpen then closeNaniteBus(arr) end
+        if not arr.markerWarned then
+          local needMore = math.max(1, #arrays - owned)
+          log(LEVEL.WARN, string.format("Only %d T%d nanites in subnet - need %d more nanites to run all %d arrays concurrently",
+            owned, tier, needMore, #arrays))
+          arr.markerWarned = true
+        end
         arr.currentTier = "Wait T" .. tostring(tier)
-        arr.pipelineDeferred = true
+        arr.markerDeferredKey = inp.key
         arr.swapFailureSeconds = 0
         renderDirty = true
-        log(LEVEL.DEBUG, string.format("[%s] Deferred T%d (SRTF pipelining: waiting on shorter-remaining peer).", arr.name, tier))
-        if oldTier and oldTier ~= tier and not isPipelinedTier(oldTier) then
-          topUpArraysOnTier(oldTier, arr)
+        if oldTier and oldTier ~= tier then
+          if isPipelinedTier(oldTier) then
+            clearPipelineDeferrals()
+            reconcilePipelinedTiers(nil)
+          else
+            topUpArraysOnTier(oldTier, arr)
+          end
         end
         return true
-      end
-    end
-
-    -- Allocate 100% of available stock across stacked inputs, capped at maxNanitesPerArray (30,720),
-    -- reserving at least 1 for every input slot so no slot is ever written as 0.
-    local sizes, lent = {}, {}
-    local remCap = maxNanitesPerArray
-    for _, inp in ipairs(slotInfo.inputs) do
-      if (subnetMap[inp.key] or 0) < 1 then
+      else
         if busOpen then closeNaniteBus(arr) end
-        return false, string.format("missing %s in Nanite Subnet for T%d", inp.label or inp.key, tier)
-      end
-      sizes[inp.index] = 1
-      remCap = remCap - 1
-    end
-    local totalN = #slotInfo.inputs
-    for _, inp in ipairs(slotInfo.inputs) do
-      if remCap <= 0 then break end
-      local extraAvail = math.max(0, (subnetMap[inp.key] or 0) - 1)
-      local add = math.min(remCap, extraAvail)
-      sizes[inp.index] = sizes[inp.index] + add
-      remCap = remCap - add
-      totalN = totalN + add
-    end
-    for _, inp in ipairs(slotInfo.inputs) do
-      lent[inp.key] = (lent[inp.key] or 0) + sizes[inp.index]
-    end
-
-    local pOk, pErr = pushPlannedPattern(arr, tier, sizes, lent, totalN, tierDisplay, busOpen)
-    if not pOk then return false, pErr end
-    log(LEVEL.DEBUG, string.format("%s supplied T%d (%s, %d nanites, pipelined).", arr.name, tier, arr.currentTier, arr.providedNanites))
-  else
-    -- T1-T7: Exact dynamic allocation (`min(30720, floor(total / k))`, markers stay 1!)
-    local totalMap = getTotalOwnedMap(subnetMap)
-
-    -- Graceful fallback when not enough lower-tier marker nanites exist for all arrays concurrently
-    for _, inp in ipairs(slotInfo.inputs) do
-      if inp.isMarker and (subnetMap[inp.key] or 0) < 1 then
-        local owned = totalMap[inp.key] or 0
-        if owned > 0 then
-          if busOpen then closeNaniteBus(arr) end
-          if not arr.markerWarned then
-            local needMore = math.max(1, #arrays - owned)
-            log(LEVEL.WARN, string.format("Only %d T%d nanites in subnet - need %d more nanites to run all %d arrays concurrently",
-              owned, tier, needMore, #arrays))
-            arr.markerWarned = true
-          end
-          arr.currentTier = "Wait T" .. tostring(tier)
-          arr.markerDeferredKey = inp.key
-          arr.swapFailureSeconds = 0
-          renderDirty = true
-          if oldTier and oldTier ~= tier then
-            if isPipelinedTier(oldTier) then clearPipelineDeferrals() else topUpArraysOnTier(oldTier, arr) end
-          end
-          return true
-        else
-          if busOpen then closeNaniteBus(arr) end
-          return false, string.format("missing %s (T%d marker) in Nanite Subnet", inp.label or inp.key, tier)
-        end
+        return false, string.format("missing %s (T%d marker) in Nanite Subnet", inp.label or inp.key, tier)
       end
     end
-
-    local sizes, lent, totalN = computeSplitPlan(tier, arr, totalMap, true)
-    if not sizes then
-      if busOpen then closeNaniteBus(arr) end
-      return false, lent
-    end
-
-    -- Check whether subnet currently has enough without shrinking peers (e.g. >30,720 total stock!)
-    local needRebalance = false
-    local affectedKeys = {}
-    for _, inp in ipairs(slotInfo.inputs) do
-      local reqAmt = sizes[inp.index]
-      if not inp.isMarker then affectedKeys[inp.key] = true end
-      if (subnetMap[inp.key] or 0) < reqAmt then
-        needRebalance = true
-      end
-    end
-
-    if needRebalance then
-      if busOpen then
-        closeNaniteBus(arr)
-        busOpen = false
-      end
-      syncSharedSplitPools(affectedKeys, arr, arr, tier)
-      -- Re-check subnet stock after peers shrunk to their exact fair share
-      subnetMap, stockErr = getSubnetStockMap()
-      if not subnetMap then return false, stockErr end
-      for _, inp in ipairs(slotInfo.inputs) do
-        local avail = subnetMap[inp.key] or 0
-        if avail < 1 then
-          return false, string.format("not enough %s in Nanite Subnet for T%d after rebalance", inp.label or inp.key, tier)
-        end
-        if sizes[inp.index] > avail then
-          local diff = sizes[inp.index] - avail
-          sizes[inp.index] = avail
-          lent[inp.key] = math.max(0, (lent[inp.key] or 0) - diff)
-          totalN = totalN - diff
-        end
-      end
-    end
-
-    local pOk, pErr = pushPlannedPattern(arr, tier, sizes, lent, totalN, tierDisplay, busOpen)
-    if not pOk then return false, pErr end
-    log(LEVEL.DEBUG, string.format("%s supplied T%d (%s, %d nanites).", arr.name, tier, arr.currentTier, arr.providedNanites))
   end
 
-  -- Step 4: If we returned an old tier, wake deferred pipelined peers or evenly grow split peers
+  local sizes, lent, totalN = computeSplitPlan(tier, arr, totalMap, true)
+  if not sizes then
+    if busOpen then closeNaniteBus(arr) end
+    return false, lent
+  end
+
+  -- Check whether subnet currently has enough without shrinking peers (e.g. >30,720 total stock!)
+  local needRebalance = false
+  local affectedKeys = {}
+  for _, inp in ipairs(slotInfo.inputs) do
+    local reqAmt = sizes[inp.index]
+    if not inp.isMarker then affectedKeys[inp.key] = true end
+    if (subnetMap[inp.key] or 0) < reqAmt then
+      needRebalance = true
+    end
+  end
+
+  if needRebalance then
+    if busOpen then
+      closeNaniteBus(arr)
+      busOpen = false
+    end
+    syncSharedSplitPools(affectedKeys, arr, arr, tier)
+    -- Re-check subnet stock after peers shrunk to their exact fair share
+    subnetMap, stockErr = getSubnetStockMap()
+    if not subnetMap then return false, stockErr end
+    for _, inp in ipairs(slotInfo.inputs) do
+      local avail = subnetMap[inp.key] or 0
+      if avail < 1 then
+        return false, string.format("not enough %s in Nanite Subnet for T%d after rebalance", inp.label or inp.key, tier)
+      end
+      if sizes[inp.index] > avail then
+        local diff = sizes[inp.index] - avail
+        sizes[inp.index] = avail
+        lent[inp.key] = math.max(0, (lent[inp.key] or 0) - diff)
+        totalN = totalN - diff
+      end
+    end
+  end
+
+  local pOk, pErr = pushPlannedPattern(arr, tier, sizes, lent, totalN, tierDisplay, busOpen)
+  if not pOk then return false, pErr end
+  log(LEVEL.DEBUG, string.format("%s supplied T%d (%s, %d nanites).", arr.name, tier, arr.currentTier, arr.providedNanites))
+
+  -- If we returned an old tier, cascade freed pipelined nanites or evenly grow split peers
   if oldTier and oldTier ~= tier then
     if isPipelinedTier(oldTier) then
       clearPipelineDeferrals()
+      reconcilePipelinedTiers(nil)
     else
       topUpArraysOnTier(oldTier, arr)
     end
@@ -1962,6 +2210,7 @@ local function finishArray(arr)
   arr.assignments = nil
   arr.referenceAddress = nil
   arr.desiredTier = nil
+  arr.desiredTierName = nil
   arr.progressPercent = nil
   arr.currentTier = nil
   arr.batchStartUptime = nil
@@ -1969,10 +2218,11 @@ local function finishArray(arr)
   arr.state = "IDLE"
   renderDirty = true
 
-  -- Wake any deferred pipelined arrays / top up any under-cap non-pipelined peers
+  -- Cascade freed pipelined nanites / top up any under-cap non-pipelined peers
   if oldTier then
     if isPipelinedTier(oldTier) then
       clearPipelineDeferrals()
+      reconcilePipelinedTiers(nil)
     else
       topUpArraysOnTier(oldTier, arr)
     end
@@ -2768,8 +3018,10 @@ local function startup()
         local pOk, prog = pcall(ref.getWorkProgress)
         if tOk and pTier and pTier.tier and nOk and pAmt and pAmt > 0 then
           arr.providedTier = pTier.tier
+          arr.desiredTier = pTier.tier
           arr.providedNanites = pAmt
           arr.currentTier = pTier.name and (TIER_DISPLAY_NAMES[pTier.name] or pTier.name) or ("T" .. pTier.tier)
+          arr.desiredTierName = arr.currentTier
           local sInfo = naniteSlots[pTier.tier]
           if sInfo then
             local lent = {}
@@ -2791,6 +3043,7 @@ local function startup()
               end
             end
             arr.lentItems = lent
+            arr.lentEstimated = true
           end
         elseif pOk and (prog or 0) == 0 and (not nOk or (pAmt or 0) == 0) then
           isParkedAtZero = true
