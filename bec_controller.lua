@@ -20,7 +20,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.0-multi"
+local VERSION = "4.1-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -376,7 +376,6 @@ end
 
 local function fatalError(message)
   log(LEVEL.ERROR, message)
-  pcall(filesystem.remove, DATA_CACHE_PATH)
   setDispatcherPhase("FATAL: " .. message)
   sendDiscordMessage("FATAL: " .. message, true)
   while true do os.sleep(5) end
@@ -1670,7 +1669,10 @@ local function discoverArrayNodes(allNodes, hasAnyInProgress)
   end
 
   if hasAnyInProgress then
-    fatalError("Cannot auto-probe IO Nodes while nodes are mid-craft and cache is missing/stale. Wait for active crafts or set ioNodes in " .. ARRAYS_CONFIG_PATH)
+    log(LEVEL.WARN, "Probing IO Nodes while mid-craft - safely pausing active nodes with speedDivisor=1000000.")
+    for _, addr in ipairs(allNodes) do
+      pcall(component.proxy(addr).setSpeedDivisor, 1000000)
+    end
   end
 
   setDispatcherPhase("Probing IO Nodes per Array")
@@ -1770,6 +1772,11 @@ local function discoverArrayNodes(allNodes, hasAnyInProgress)
     log(LEVEL.WARN, unclaimed .. " IO Node(s) were not matched to any configured array.")
   end
 
+  if hasAnyInProgress then
+    for _, addr in ipairs(allNodes) do
+      pcall(component.proxy(addr).setSpeedDivisor, 1)
+    end
+  end
   saveCachedSection("arrayNodes", { signature = sig, mapping = mapping })
 end
 
@@ -2282,7 +2289,10 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
   end
 
   if hasAnyInProgress then
-    fatalError("Topology changed while IO Nodes are mid-craft - wait for crafts to finish before rebooting.")
+    log(LEVEL.WARN, "Topology changed (or cache missing) while IO Nodes are mid-craft - safely pausing active nodes during probe.")
+    for _, addr in ipairs(allNodes) do
+      pcall(component.proxy(addr).setSpeedDivisor, 1000000)
+    end
   end
 
   setDispatcherPhase("Auto-discovering " .. #allDiodes .. " array(s)")
@@ -2517,6 +2527,13 @@ local function autoDiscoverTopology(allNodes, hasAnyInProgress)
       name, #grp.ioNodes, grp.diode:sub(1, 6), grp.diodeDist or 0, grp.naniteRedstone:sub(1, 6)))
   end
 
+  if hasAnyInProgress then
+    for _, addr in ipairs(allNodes) do
+      pcall(component.proxy(addr).setSpeedDivisor, 1)
+    end
+    log(LEVEL.INFO, "Restored speedDivisor=1 on all IO Nodes after mid-craft probe.")
+  end
+
   saveCachedSection("autoTopology", {
     signature = sig,
     inputRedstone = inputRs,
@@ -2572,6 +2589,7 @@ local function startup()
   for _, addr in ipairs(allNodes) do
     local node = component.proxy(addr)
     pcall(node.setWorkAllowed, false)
+    pcall(node.setSpeedDivisor, 1)
     local ok, hw = pcall(node.hasWork)
     if ok and hw then anyInProgress = true end
   end
