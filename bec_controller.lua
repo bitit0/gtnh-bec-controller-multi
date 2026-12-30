@@ -21,7 +21,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.4.3-multi"
+local VERSION = "4.4.4-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -951,10 +951,29 @@ end
 -- Dynamic Nanite Manager (10 shared patterns "1".."10", Blocking OFF, unit chunks)
 
 local nanitePatterns = {}
+local naniteControllerAddr
+
+local function getNaniteController()
+  if naniteControllerAddr and component.list("me_controller", true)[naniteControllerAddr] then
+    return naniteControllerAddr, component.proxy(naniteControllerAddr)
+  end
+  naniteControllerAddr = nil
+  local fallbackAddr, fallbackProxy = nil, nil
+  for address in component.list("me_controller", true) do
+    local proxy = component.proxy(address)
+    if not fallbackAddr then fallbackAddr, fallbackProxy = address, proxy end
+    local ok, craftables = pcall(proxy.getCraftables, { label = "1" })
+    if ok and craftables and craftables[1] then
+      naniteControllerAddr = address
+      return address, proxy
+    end
+  end
+  if fallbackAddr then return fallbackAddr, fallbackProxy end
+end
 
 local function nanitePattern(tier)
   if nanitePatterns[tier] then return nanitePatterns[tier] end
-  local address, controller = firstComponent("me_controller")
+  local address, controller = getNaniteController()
   if not address then return nil, "could not find the nanite subnet's ME controller" end
   local ok, craftables = pcall(controller.getCraftables, { label = tostring(tier) })
   if not ok then return nil, tostring(craftables) end
@@ -1140,7 +1159,7 @@ local function applyPatternInputSizes(tier, sizesByIndex)
 end
 
 local function getSubnetStockMap()
-  local address, controller = firstComponent("me_controller")
+  local address, controller = getNaniteController()
   if not address then return nil, "could not find the nanite subnet's ME controller" end
   local ok, items = pcall(controller.getItemsInNetwork)
   if not ok or not items then return nil, "could not read Nanite Subnet items" end
