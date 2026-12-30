@@ -21,7 +21,7 @@ local event = require("event")
 local filesystem = require("filesystem")
 local serialization = require("serialization")
 
-local VERSION = "4.4.2-multi"
+local VERSION = "4.4.3-multi"
 local SCRIPT_PATH = "/home/bec_controller.lua"
 local SHRC_PATH = "/home/.shrc"
 local CONFIG_PATH = "/home/config.cfg"
@@ -485,21 +485,49 @@ end
 local function scanExtractionTransposer()
   for address in component.list("transposer", true) do
     local transposer = component.proxy(address)
-    local activeSides, markerSide = {}, nil
+    local ioSides, fallbackSides = {}, {}
+    local markerSide = nil
     for side = 0, 5 do
       local ok, size = pcall(transposer.getInventorySize, side)
       if ok and size and size > 0 then
-        table.insert(activeSides, side)
+        local nameOk, invName = pcall(transposer.getInventoryName, side)
+        local isIoPort = (size == 12) or (nameOk and type(invName) == "string" and invName:lower():find("ioport", 1, true) ~= nil)
+        if isIoPort then
+          table.insert(ioSides, side)
+          local markerOk, marker = pcall(transposer.getStackInSlot, side, EXTRACTION_MARKER_SLOT)
+          if markerOk and marker then markerSide = side end
+        else
+          table.insert(fallbackSides, side)
+        end
+      end
+    end
+    if not markerSide then
+      for _, side in ipairs(fallbackSides) do
         local markerOk, marker = pcall(transposer.getStackInSlot, side, EXTRACTION_MARKER_SLOT)
         if markerOk and marker then markerSide = side end
       end
     end
     if markerSide then
       local otherSide
-      for _, side in ipairs(activeSides) do
-        if side ~= markerSide then otherSide = side end
+      for _, side in ipairs(ioSides) do
+        if side ~= markerSide then
+          local cOk, cell = pcall(transposer.getStackInSlot, side, IO_PORT_SLOT)
+          if cOk and cell then
+            otherSide = side
+            break
+          elseif not otherSide then
+            otherSide = side
+          end
+        end
       end
-      return { address = address, markerSide = markerSide, otherSide = otherSide }
+      if not otherSide then
+        for _, side in ipairs(fallbackSides) do
+          if side ~= markerSide then otherSide = side end
+        end
+      end
+      if otherSide then
+        return { address = address, markerSide = markerSide, otherSide = otherSide }
+      end
     end
   end
 end
